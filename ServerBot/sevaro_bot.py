@@ -77,7 +77,11 @@ CASE_ACCEPTED_FILE = "case_accepted.json"
 CASE_ACKNOWLEDGED_FILE = "case_acknowledged"
 LOGIN_URL = "https://login.mysevaro.com"
 HOME_URL = "https://login.mysevaro.com/app/UserHome"
-RESCUE_SELECTOR = "li.rescue-dashboard-container a.nav-link"
+# Synapse was redesigned ~Dec 10 2026 (new "sev-*" design system). The old
+# top-bar link li.rescue-dashboard-container is gone; Rescue is now a toggle
+# button in the top bar, and the sidebar items are aria-labelled buttons.
+RESCUE_SELECTOR = 'button[role="tab"][data-sev-toggle-id="rescue"]'
+WAITING_ROOM_SELECTOR = 'button.sev-main-navigation__item-btn[aria-label="Waiting room"]'
 SYNAPSE_SELECTOR = '[data-se="app-card-title"][title="Synapse 2.0"]'
 NOTIFICATION_POPUP_SELECTOR = "div.rescue-notification-container"
 
@@ -420,6 +424,21 @@ def _synapse_app_is_healthy(synapse_page):
         return False
 
 
+def _click_rescue(page, force_reopen=False):
+    """Open the Rescue view via the top-bar toggle. Skips the click if it's
+    already selected (unless force_reopen), and falls back to a DOM click if an
+    overlay (e.g. the notifications dropdown) intercepts the pointer."""
+    btn = page.locator(RESCUE_SELECTOR).first
+    if not force_reopen and btn.get_attribute("aria-selected") == "true":
+        log("ℹ️ Rescue toggle already selected")
+        return
+    try:
+        btn.click(timeout=5000)
+    except PlaywrightTimeoutError:
+        log("⚠️ Rescue toggle click intercepted, dispatching DOM click instead")
+        btn.dispatch_event("click")
+
+
 def start_synapse(context, page):
     for attempt in range(1, SYNAPSE_MAX_RETRIES + 1):
         synapse_page = None
@@ -427,9 +446,12 @@ def start_synapse(context, page):
             synapse_page = launch_synapse_tab(context, page)
 
             if _synapse_app_is_healthy(synapse_page):
-                synapse_page.locator(RESCUE_SELECTOR).click()
+                _click_rescue(synapse_page)
                 log("🎯 Rescue Dashboard opened")
-                dump_page_html(synapse_page, "after_rescue_dashboard")
+                # Give the new Rescue view time to render before capturing it.
+                time.sleep(5)
+                log(f"🌐 Rescue view URL: {synapse_page.url}")
+                dump_page_html(synapse_page, "after_rescue_dashboard", screenshot=True)
                 return synapse_page
 
             log(f"⚠️ Synapse loaded without sidebar (attempt {attempt}/{SYNAPSE_MAX_RETRIES})")
@@ -570,8 +592,8 @@ def _prune_html_dumps():
         log(f"⚠️ Could not prune HTML dumps: {e}")
 
 
-def dump_page_html(page, label="debug"):
-    """Dump page HTML to a file for debugging."""
+def dump_page_html(page, label="debug", screenshot=False):
+    """Dump page HTML (and optionally a full-page screenshot) for debugging."""
     try:
         ts = datetime.now(LOCAL_TZ).strftime("%Y%m%d_%H%M%S")
         path = f"data/{ts}_{label}.html"
@@ -579,6 +601,13 @@ def dump_page_html(page, label="debug"):
         with open(path, "w", encoding="utf-8") as f:
             f.write(html)
         log(f"📄 Page HTML dumped to {path}")
+        if screenshot:
+            try:
+                png = f"data/{ts}_{label}.png"
+                page.screenshot(path=png, full_page=True, timeout=15000)
+                log(f"📸 Screenshot saved to {png}")
+            except Exception as e:
+                log(f"⚠️ Could not save screenshot: {e}")
         _prune_html_dumps()
     except Exception as e:
         log(f"⚠️ Could not dump page HTML: {e}")
@@ -745,13 +774,16 @@ def _refresh_dashboard(page):
     """Navigate away from rescue dashboard and back to force Angular to rebuild the component.
     This ensures the table always shows fresh data from the API."""
     try:
-        away_link = page.locator("li.waitingRoom")
+        away_link = page.locator(WAITING_ROOM_SELECTOR)
         if away_link.count() > 0 and away_link.first.is_visible():
-            away_link.first.click()
+            try:
+                away_link.first.click(timeout=5000)
+            except PlaywrightTimeoutError:
+                away_link.first.dispatch_event("click")
             time.sleep(2)
         rescue_link = page.locator(RESCUE_SELECTOR)
         if rescue_link.count() > 0 and rescue_link.first.is_visible():
-            rescue_link.first.click()
+            _click_rescue(page, force_reopen=True)
             time.sleep(2)
     except Exception as e:
         log(f"⚠️ Dashboard refresh failed: {e}")
@@ -828,6 +860,121 @@ def bot_loop(page):
         dump_page_html(page, "unhandled_error")
 
 
+# ---------------- OBSERVATION MODE (new Synapse UI) ---------------- #
+#
+# The Dec 2026 Synapse redesign removed every element bot_loop/handle_new_case
+# relied on (rescue count badge, div.complete-row, the rescue notification
+# popup). Until those are rewritten against real markup of the new Rescue view,
+# the bot runs in observation mode: it NEVER clicks Accept, it records the
+# Rescue view whenever it changes, and it alerts the user on Telegram when an
+# Accept button appears so they can accept manually.
+
+OBSERVE_POLL_SECONDS = 5
+OBSERVE_REFRESH_SECONDS = 60       # re-open the Rescue view to keep data fresh
+OBSERVE_PERIODIC_DUMP_SECONDS = 600
+OBSERVE_MIN_DUMP_GAP_SECONDS = 20  # throttle change-triggered dumps
+
+ACCEPT_TEXT = re.compile(r"\bAccept\b", re.I)
+
+# Text of every tab / nav link / badge / dialog on the page. Counts like
+# "All (1)" or a badge going 0 -> 1 change this, so a new case should too.
+_SIGNATURE_JS = r"""
+() => {
+  const sel = '[role="tab"], .nav-link, sevaro-badge, [role="dialog"], ' +
+              '[role="alertdialog"], app-notification-card, ' +
+              'app-post-rescue-broadcast-popup';
+  const out = [];
+  for (const el of document.querySelectorAll(sel)) {
+    const r = el.getBoundingClientRect();
+    if (r.width === 0 && r.height === 0) continue;
+    // Drop relative times ("13 hours ago") so they don't count as changes.
+    const t = (el.innerText || el.getAttribute('aria-label') || '')
+      .replace(/\b(a few|an?|\d+)\s+(second|minute|hour|day)s?\s+ago\b/gi, '')
+      .replace(/\s+/g, ' ').trim();
+    if (t) out.push(el.tagName.toLowerCase() + ': ' + t.slice(0, 120));
+  }
+  return out;
+}
+"""
+
+
+def _page_signature(page):
+    try:
+        return page.evaluate(_SIGNATURE_JS)
+    except Exception as e:
+        log(f"⚠️ Could not read page signature: {e}")
+        return None
+
+
+def _visible_accept_buttons(page):
+    try:
+        return page.locator("button:visible").filter(has_text=ACCEPT_TEXT).count()
+    except Exception:
+        return 0
+
+
+def observe_loop(page):
+    log("👀 Observation mode: recording the new Rescue view (will NOT accept cases)")
+    last_sig = None
+    last_dump = 0.0
+    last_periodic = time.time()
+    last_refresh = time.time()
+    accept_visible = False
+
+    try:
+        while not SHUTDOWN_REQUESTED:
+            check_hard_timeout()
+            now = time.time()
+
+            if page.locator('input[name="identifier"]').count() > 0:
+                log("⚠️ Detected login page. Session expired, exiting bot.")
+                dump_page_html(page, "session_expired")
+                send_notification("❌ Session expired while running. Please start the bot again.")
+                return
+
+            accept_count = _visible_accept_buttons(page)
+            if accept_count and not accept_visible:
+                log(f"🔔 {accept_count} Accept button(s) visible — possible rescue case")
+                dump_page_html(page, "possible_case", screenshot=True)
+                last_dump = now
+                if not send_notification(
+                    "🚨 Possible rescue case on screen! The bot can't accept cases in the "
+                    "new Synapse UI yet — please accept it manually."
+                ):
+                    log("❌ Telegram failed. Exiting bot.")
+                    sys.exit(1)
+            elif not accept_count and accept_visible:
+                log("💤 Accept button gone")
+                dump_page_html(page, "possible_case_gone", screenshot=True)
+                last_dump = now
+            accept_visible = bool(accept_count)
+
+            sig = _page_signature(page)
+            if sig is not None and sig != last_sig:
+                if last_sig is not None:
+                    added = [s for s in sig if s not in last_sig]
+                    removed = [s for s in last_sig if s not in sig]
+                    log(f"🔄 Rescue view changed. +{added[:10]} -{removed[:10]}")
+                    if now - last_dump >= OBSERVE_MIN_DUMP_GAP_SECONDS:
+                        dump_page_html(page, "rescue_view_changed", screenshot=True)
+                        last_dump = now
+                last_sig = sig
+
+            if now - last_periodic >= OBSERVE_PERIODIC_DUMP_SECONDS:
+                dump_page_html(page, "rescue_view_periodic", screenshot=True)
+                last_periodic = last_dump = now
+
+            # Don't navigate away while a possible case is on screen.
+            if not accept_visible and now - last_refresh >= OBSERVE_REFRESH_SECONDS:
+                _refresh_dashboard(page)
+                last_refresh = time.time()
+
+            interruptible_sleep(OBSERVE_POLL_SECONDS)
+    except Exception as e:
+        log(f"⚠️ Unhandled bot error: {e}")
+        dump_page_html(page, "unhandled_error", screenshot=True)
+
+
 # ================= MAIN =================
 
 def log_external_ip(playwright):
@@ -864,10 +1011,16 @@ with sync_playwright() as p:
         page = context.new_page()
         login(page)
         new_page = start_synapse(context, page)
-        if not send_notification("🟢 Bot is now watching for rescue cases."):
+        if not send_notification(
+            "🟡 Synapse changed its layout, so the bot is in OBSERVATION MODE: it will "
+            "NOT accept cases. It records the new Rescue page and pings you if an "
+            "Accept button appears. Please watch for cases manually."
+        ):
             log("❌ Telegram failed. Exiting bot.")
             sys.exit(1)
-        bot_loop(new_page)
+        # bot_loop(new_page) relies on pre-redesign selectors; re-enable once
+        # it's been rewritten for the new Rescue view.
+        observe_loop(new_page)
 
     finally:
         if browser:
