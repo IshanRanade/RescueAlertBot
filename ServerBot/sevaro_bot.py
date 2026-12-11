@@ -83,7 +83,21 @@ HOME_URL = "https://login.mysevaro.com/app/UserHome"
 RESCUE_SELECTOR = 'button[role="tab"][data-sev-toggle-id="rescue"]'
 WAITING_ROOM_SELECTOR = 'button.sev-main-navigation__item-btn[aria-label="Waiting room"]'
 SYNAPSE_SELECTOR = '[data-se="app-card-title"][title="Synapse 2.0"]'
-NOTIFICATION_POPUP_SELECTOR = "div.rescue-notification-container"
+
+# New Rescue dashboard (app-rescue-dashboard): a sevaro-table with one row per
+# case. Columns are keyed by data-sev-column-key. A case row always has a
+# hospital cell, which also excludes any "no data" placeholder row.
+RESCUE_DASHBOARD_INDICATOR = "app-rescue-dashboard"
+ACTIVE_RESCUES_TAB = 'app-rescue-dashboard button[role="tab"][data-sev-tab-id="activeRescues"]'
+CASE_ROW_SELECTOR = 'app-rescue-dashboard tbody tr:has(td[data-sev-column-key="hospital"])'
+ROW_HOSPITAL = '.rescue-dashboard__hospital-name'
+ROW_HOSPITAL_AVATAR = '[data-dd-action-name="rescue-dashboard-hospital"] .sev-avatar'
+ROW_PATIENT_AVATAR = '[data-dd-action-name="rescue-dashboard-patient-name"] .sev-avatar'
+ROW_PATIENT_NAME = '[data-dd-action-name="rescue-dashboard-patient-name"] .sev-avatar__title'
+ROW_PATIENT_MRN = '[data-dd-action-name="rescue-dashboard-patient-name"] .sev-avatar__subtitle'
+ROW_ACTIONS = 'td[data-sev-column-key="actions"]'
+ROW_NOT_CREDENTIALED = '.rescue-dashboard__blocked'  # "You're not credentialed for this hospital."
+ACCEPT_TEXT = re.compile(r"^\s*Accept\b", re.I)
 
 EMAIL = os.environ.get("EMAIL")
 PASSWORD = os.environ.get("PASSWORD")
@@ -424,19 +438,48 @@ def _synapse_app_is_healthy(synapse_page):
         return False
 
 
-def _click_rescue(page, force_reopen=False):
-    """Open the Rescue view via the top-bar toggle. Skips the click if it's
-    already selected (unless force_reopen), and falls back to a DOM click if an
-    overlay (e.g. the notifications dropdown) intercepts the pointer."""
-    btn = page.locator(RESCUE_SELECTOR).first
-    if not force_reopen and btn.get_attribute("aria-selected") == "true":
-        log("ℹ️ Rescue toggle already selected")
-        return
+def _click(locator):
+    """Click, falling back to a DOM click if an overlay (e.g. the notifications
+    dropdown) intercepts the pointer."""
     try:
-        btn.click(timeout=5000)
+        locator.click(timeout=5000)
     except PlaywrightTimeoutError:
-        log("⚠️ Rescue toggle click intercepted, dispatching DOM click instead")
-        btn.dispatch_event("click")
+        log("⚠️ Click intercepted, dispatching DOM click instead")
+        locator.dispatch_event("click")
+
+
+def _rescue_dashboard_present(page, timeout_ms=0):
+    try:
+        if timeout_ms <= 0:
+            return page.locator(RESCUE_DASHBOARD_INDICATOR).count() > 0
+        page.locator(RESCUE_DASHBOARD_INDICATOR).first.wait_for(
+            state="attached", timeout=timeout_ms
+        )
+        return True
+    except Exception:
+        return False
+
+
+def _open_rescue_dashboard(page):
+    """Show the Rescue dashboard (Active tab). The Rescue toggle reports
+    aria-selected="true" even while another view is showing, so presence of
+    app-rescue-dashboard is the only reliable signal. Returns True on success."""
+    for _ in range(2):
+        if not _rescue_dashboard_present(page):
+            _click(page.locator(RESCUE_SELECTOR).first)
+        if _rescue_dashboard_present(page, timeout_ms=8000):
+            break
+    else:
+        return False
+
+    active_tab = page.locator(ACTIVE_RESCUES_TAB).first
+    try:
+        if active_tab.count() and active_tab.get_attribute("aria-selected") != "true":
+            _click(active_tab)
+            time.sleep(1)
+    except Exception as e:
+        log(f"⚠️ Could not select Active rescues tab: {e}")
+    return True
 
 
 def start_synapse(context, page):
@@ -446,16 +489,15 @@ def start_synapse(context, page):
             synapse_page = launch_synapse_tab(context, page)
 
             if _synapse_app_is_healthy(synapse_page):
-                _click_rescue(synapse_page)
-                log("🎯 Rescue Dashboard opened")
-                # Give the new Rescue view time to render before capturing it.
-                time.sleep(5)
-                log(f"🌐 Rescue view URL: {synapse_page.url}")
-                dump_page_html(synapse_page, "after_rescue_dashboard", screenshot=True)
-                return synapse_page
-
-            log(f"⚠️ Synapse loaded without sidebar (attempt {attempt}/{SYNAPSE_MAX_RETRIES})")
-            dump_page_html(synapse_page, f"synapse_no_sidebar_attempt{attempt}")
+                if _open_rescue_dashboard(synapse_page):
+                    log("🎯 Rescue Dashboard opened")
+                    dump_page_html(synapse_page, "after_rescue_dashboard")
+                    return synapse_page
+                log(f"⚠️ Rescue dashboard did not open (attempt {attempt}/{SYNAPSE_MAX_RETRIES})")
+                dump_page_html(synapse_page, f"rescue_dashboard_missing_attempt{attempt}", screenshot=True)
+            else:
+                log(f"⚠️ Synapse loaded without sidebar (attempt {attempt}/{SYNAPSE_MAX_RETRIES})")
+                dump_page_html(synapse_page, f"synapse_no_sidebar_attempt{attempt}")
 
         except Exception as e:
             log(f"⚠️ Synapse failed to load (attempt {attempt}/{SYNAPSE_MAX_RETRIES}): {e}")
@@ -481,40 +523,34 @@ def start_synapse(context, page):
 
 def get_text(locator):
     """Get text content from locator, or None if not found."""
-    return locator.text_content().strip() if locator.count() > 0 else None
+    if locator.count() == 0:
+        return None
+    text = (locator.text_content() or "").strip()
+    return text or None
 
 
-def extract_case_info(page):
-    """Extract hospital name, patient name, and patient ID from the case row."""
+def extract_case_info(row):
+    """Extract hospital name, patient name, and patient ID (MRN) from a case
+    row. Falls back to the avatars' aria-labels ("St. Bernard's" /
+    "Norma Johnson, MRN SM02681575") if the visible text spans are missing."""
     try:
-        case_row = page.locator('div.complete-row:has(button:has-text("Accept"))').first
-        if case_row.count() == 0:
-            case_row = page.locator('div.complete-row').first
-        if case_row.count() == 0:
-            return None, None, None
+        hospital = get_text(row.locator(ROW_HOSPITAL).first)
+        if not hospital:
+            avatar = row.locator(ROW_HOSPITAL_AVATAR).first
+            hospital = (avatar.get_attribute("aria-label") or "").strip() or None if avatar.count() else None
 
-        hospital = get_text(case_row.locator("div.facility-name div").first)
-        patient = get_text(case_row.locator('div[data-dd-action-name="rescue-dashboard-patient-name"] span[data-dd-privacy="mask"] span[apptruncatepopover]').first)
-        patient_id = get_text(case_row.locator('span[data-dd-action-name="rescue-dashboard-mrn"]').first)
+        patient = get_text(row.locator(ROW_PATIENT_NAME).first)
+        patient_id = get_text(row.locator(ROW_PATIENT_MRN).first)
+        if not patient or not patient_id:
+            avatar = row.locator(ROW_PATIENT_AVATAR).first
+            label = (avatar.get_attribute("aria-label") or "") if avatar.count() else ""
+            m = re.match(r"\s*(.*?),\s*MRN\s+(\S+)\s*$", label)
+            if m:
+                patient = patient or m.group(1)
+                patient_id = patient_id or m.group(2)
         return hospital, patient, patient_id
     except Exception as e:
         log(f"⚠️ Error extracting case info: {e}")
-        return None, None, None
-
-
-def extract_notification_case_info(page):
-    """Extract hospital, patient name, and patient ID from the notification popup."""
-    try:
-        popup = page.locator(NOTIFICATION_POPUP_SELECTOR).first
-        if popup.count() == 0:
-            return None, None, None
-
-        hospital = get_text(popup.locator('[data-dd-action-name="rescue-notification-facility-name"]').first)
-        patient = get_text(popup.locator('[data-dd-action-name="rescue-notification-patient-name"]').first)
-        patient_id = get_text(popup.locator('[data-dd-action-name="rescue-notification-patient-mrn"]').first)
-        return hospital, patient, patient_id
-    except Exception as e:
-        log(f"⚠️ Error extracting notification case info: {e}")
         return None, None, None
 
 
@@ -615,6 +651,11 @@ def dump_page_html(page, label="debug", screenshot=False):
 
 # Remembers the last case we ignored so we log it once, not every poll.
 LAST_IGNORED_KEY = None
+# Patient IDs of cases seen with a blocked hospital name, so the same case is
+# still ignored if it later shows up under a different/shortened hospital name.
+BLOCKED_PATIENT_IDS = set()
+# Case keys already logged as "not credentialed" (log once per case).
+NOT_CREDENTIALED_LOGGED = set()
 
 
 def case_is_blocked(hospital, patient, patient_id):
@@ -622,7 +663,13 @@ def case_is_blocked(hospital, patient, patient_id):
     is, the bot must NOT accept the case. Logs once per distinct blocked case to
     avoid spamming the log while the case lingers on the dashboard."""
     global LAST_IGNORED_KEY
+    pid = (patient_id or "").strip()
     blocked, matched = is_hospital_blocked(hospital)
+    if blocked:
+        if pid:
+            BLOCKED_PATIENT_IDS.add(pid)
+    elif pid and pid in BLOCKED_PATIENT_IDS:
+        blocked, matched = True, f"patient ID {pid} seen earlier as a blocked case"
     if not blocked:
         return False
     key = f"{hospital}|{patient_id}"
@@ -635,128 +682,126 @@ def case_is_blocked(hospital, patient, patient_id):
     return True
 
 
-def handle_new_case(page):
-    """Look for an Accept button on the page and click it.
-    Uses the same proven poll-and-click approach from v1.2/v1.3: find the button,
-    extract case info, click, and trust the click succeeded.
-    Returns: "accepted" if case was accepted,
-             "ignored" if the case's hospital is on the user's blocklist,
-             "not_credentialed" if no Accept button found (user not credentialed),
-             "failed" if credentialed but could not complete acceptance."""
-    try:
-        accept_selector = 'button:has-text("Accept")'
-        saw_accept_button = False
+def _row_accept_button(row):
+    """The enabled Accept button inside this row's Actions cell, or None.
+    Scoped to the row so we can never click a button belonging to another
+    case or to a notification."""
+    actions = row.locator(ROW_ACTIONS).first
+    if actions.count() == 0:
+        return None
+    btn = actions.locator("button:not([disabled]):not([aria-disabled='true'])").filter(
+        has_text=ACCEPT_TEXT
+    )
+    if btn.count() == 0:
+        btn = actions.locator(
+            "button[aria-label^='Accept' i]:not([disabled]):not([aria-disabled='true'])"
+        )
+    return btn.first if btn.count() > 0 else None
 
-        # Ensure we're on the rescue dashboard before looking for buttons
-        try:
-            page.locator(RESCUE_DASHBOARD_INDICATOR).wait_for(state="attached", timeout=5000)
-        except Exception:
+
+def _row_not_credentialed(row):
+    return row.locator(f"{ROW_ACTIONS} {ROW_NOT_CREDENTIALED}").count() > 0
+
+
+# Why the last handle_new_case() call returned "failed" (one entry per case).
+# bot_loop notifies the user once per new entry, then keeps retrying silently.
+FAILED_CASE_KEYS = set()
+
+
+def handle_new_case(page):
+    """Scan every case row on the Active rescue dashboard and accept the first
+    acceptable one (has an Accept button, hospital not blocked).
+    Returns: "accepted" if a case was accepted,
+             "ignored" if the only acceptable case(s) are on the blocklist,
+             "not_credentialed" if every case says we're not credentialed,
+             "failed" if a case had no recognizable action (possibly
+                      credentialed but we couldn't find an Accept button) or
+                      its hospital/patient/ID couldn't be read. Reasons are
+                      left in FAILED_CASE_KEYS."""
+    global FAILED_CASE_KEYS
+    FAILED_CASE_KEYS = set()
+    try:
+        if not _rescue_dashboard_present(page, timeout_ms=5000):
             log("⚠️ Not on rescue dashboard, dashboard is broken")
-            dump_page_html(page, "dashboard_broken")
+            dump_page_html(page, "dashboard_broken", screenshot=True)
             if not send_notification("❌ Dashboard is broken, please restart the bot. A case was detected that you may be credentialed for, please check the dashboard manually."):
                 log("❌ Telegram failed. Exiting bot.")
             sys.exit(1)
 
-        # Scope the dashboard Accept button to the case row. The notification popup
-        # also contains a "Accept" button, so a page-wide button:has-text("Accept")
-        # would match the popup too — and if a blocked popup is persisting, its
-        # Accept button could be clicked here and accept the blocked case. Matching
-        # only inside div.complete-row keeps the dashboard branch popup-proof and
-        # mirrors the row selector used by extract_case_info.
-        dashboard_accept_selector = 'div.complete-row button:has-text("Accept")'
-
-        for attempt in range(20):
+        # A few attempts: a fresh row may still be rendering its Actions cell.
+        for attempt in range(3):
             if SHUTDOWN_REQUESTED:
                 return "not_credentialed"
 
-            # A blocked case shown in the notification popup must NOT short-circuit
-            # this call: the popup overlays the dashboard, and a *different*,
-            # non-blocked case may be sitting in the dashboard row behind it. So a
-            # blocked popup falls through to the dashboard check below instead of
-            # returning "ignored" immediately (which would shadow that case).
-            popup_case_blocked = False
+            rows = page.locator(CASE_ROW_SELECTOR)
+            saw_blocked = saw_unknown = False
+            failing = set()
 
-            # Check notification popup first (overlays dashboard with higher z-index)
-            popup = page.locator(NOTIFICATION_POPUP_SELECTOR)
-            if popup.count() > 0:
-                popup_accept = popup.locator(accept_selector)
-                if popup_accept.count() > 0:
-                    saw_accept_button = True
-                    log("📢 Notification popup detected, using popup Accept button")
-                    hospital, patient, patient_id = extract_notification_case_info(page)
+            for i in range(rows.count()):
+                row = rows.nth(i)
+                hospital, patient, patient_id = extract_case_info(row)
+                key = f"{hospital}|{patient_id}"
 
-                    if not hospital or not patient or not patient_id:
-                        log(f"⚠️ Invalid notification case info - Hospital: {hospital}, Patient: {patient}, ID: {patient_id}")
-                        dump_page_html(page, "invalid_notification_info")
-                        time.sleep(1)
-                        continue
+                if _row_not_credentialed(row):
+                    if key not in NOT_CREDENTIALED_LOGGED:
+                        NOT_CREDENTIALED_LOGGED.add(key)
+                        log(f"💤 Not credentialed: {hospital} / {patient} / {patient_id}")
+                    continue
 
-                    if case_is_blocked(hospital, patient, patient_id):
-                        # Don't return yet — fall through to the dashboard check so a
-                        # simultaneous non-blocked case can still be accepted. The
-                        # popup exposes only Accept/Reject (no safe dismiss control),
-                        # so we leave it alone rather than clicking Reject.
-                        popup_case_blocked = True
-                    else:
-                        popup_accept.first.click(force=True)
-                        log(f"✅ Accepted case!\n   Hospital: {hospital}\n   Patient: {patient}\n   Patient ID: {patient_id}")
-                        dump_page_html(page, "accepted_popup")
-                        write_case_accepted(hospital, patient, patient_id)
-                        wait_for_acknowledge(hospital, patient, patient_id)
-                        return "accepted"
-
-            # Fall back to dashboard row Accept button (scoped to exclude the popup)
-            btn = page.locator(dashboard_accept_selector)
-            if btn.count() > 0:
-                saw_accept_button = True
-                time.sleep(1)
-                hospital, patient, patient_id = extract_case_info(page)
+                btn = _row_accept_button(row)
+                if btn is None:
+                    saw_unknown = True
+                    failing.add(f"no Accept button: {hospital} / {patient} / {patient_id}")
+                    continue
 
                 if not hospital or not patient or not patient_id:
-                    log(f"⚠️ Invalid case info - Hospital: {hospital}, Patient: {patient}, ID: {patient_id}")
-                    dump_page_html(page, "invalid_case_info")
-                    time.sleep(1)
+                    # Never accept without full case info; retried next poll.
+                    saw_unknown = True
+                    failing.add(f"invalid info: {hospital} / {patient} / {patient_id}")
                     continue
 
                 if case_is_blocked(hospital, patient, patient_id):
-                    # Dashboard case is also blocked; nothing acceptable to act on.
-                    return "ignored"
+                    saw_blocked = True
+                    continue
 
-                btn.first.click(force=True)
+                _click(btn)
                 log(f"✅ Accepted case!\n   Hospital: {hospital}\n   Patient: {patient}\n   Patient ID: {patient_id}")
-                dump_page_html(page, "accepted_dashboard")
+                time.sleep(2)
+                dump_page_html(page, "accepted_dashboard", screenshot=True)
+                # If Synapse asks for confirmation, don't guess at the dialog —
+                # tell the user to finish it by hand.
+                if page.locator('[role="dialog"]:visible, [role="alertdialog"]:visible').count() > 0:
+                    log("⚠️ A dialog appeared after clicking Accept")
+                    dump_page_html(page, "accept_dialog", screenshot=True)
+                    if not send_notification(
+                        "⚠️ Clicked Accept, but Synapse showed a confirmation dialog. "
+                        "Please open Synapse and finish accepting the case."
+                    ):
+                        log("❌ Telegram failed. Exiting bot.")
+                        sys.exit(1)
                 write_case_accepted(hospital, patient, patient_id)
                 wait_for_acknowledge(hospital, patient, patient_id)
                 return "accepted"
 
-            # A blocked popup with no non-blocked dashboard case behind it: the case
-            # is accounted for, so report "ignored" and keep watching. bot_loop calls
-            # us again shortly, so a case that appears later is still caught.
-            if popup_case_blocked:
-                return "ignored"
-
+            if not saw_unknown:
+                return "ignored" if saw_blocked else "not_credentialed"
             time.sleep(1)
 
-        if saw_accept_button:
-            log("⚠️ Accept button was visible but could not complete accept")
-            dump_page_html(page, "failed_accept_credentialed")
-            return "failed"
-        else:
-            log("💤 No Accept button (not credentialed for this case)")
-            return "not_credentialed"
+        FAILED_CASE_KEYS = failing
+        return "failed"
     except Exception as e:
         log(f"⚠️ Error in handle_new_case: {e}")
-        dump_page_html(page, "handle_error")
+        FAILED_CASE_KEYS = {f"error: {e}"}
         return "failed"
 
 
 def get_case_count(page):
-    """Get number of pending cases from badge, or 0 if none."""
-    badge = page.locator("li.rescue-dashboard-container .rescue-dashboard-count")
-    if badge.count() == 0:
+    """Number of case rows on the Active rescue dashboard. The new UI has no
+    count badge on the Rescue toggle, so the table itself is the source."""
+    try:
+        return page.locator(CASE_ROW_SELECTOR).count()
+    except Exception:
         return 0
-    text = (badge.text_content() or "").strip()
-    return int(text) if text.isdigit() else 0
 
 
 def interruptible_sleep(seconds):
@@ -767,32 +812,23 @@ def interruptible_sleep(seconds):
         time.sleep(0.1)
 
 
-RESCUE_DASHBOARD_INDICATOR = "app-rescue-dashboard"
-
-
 def _refresh_dashboard(page):
-    """Navigate away from rescue dashboard and back to force Angular to rebuild the component.
-    This ensures the table always shows fresh data from the API."""
+    """Navigate away from the rescue dashboard and back to force Angular to
+    rebuild the component, so the table always shows fresh data from the API."""
     try:
         away_link = page.locator(WAITING_ROOM_SELECTOR)
         if away_link.count() > 0 and away_link.first.is_visible():
-            try:
-                away_link.first.click(timeout=5000)
-            except PlaywrightTimeoutError:
-                away_link.first.dispatch_event("click")
+            _click(away_link.first)
             time.sleep(2)
-        rescue_link = page.locator(RESCUE_SELECTOR)
-        if rescue_link.count() > 0 and rescue_link.first.is_visible():
-            _click_rescue(page, force_reopen=True)
-            time.sleep(2)
+        if not _open_rescue_dashboard(page):
+            log("⚠️ Rescue dashboard did not reopen after refresh")
     except Exception as e:
         log(f"⚠️ Dashboard refresh failed: {e}")
 
 
 def bot_loop(page):
     last_state = None
-    cases_without_popup = 0
-    POPUP_FAILURE_THRESHOLD = 3
+    notified_failures = set()
     log("👀 Bot running...")
 
     try:
@@ -807,47 +843,34 @@ def bot_loop(page):
                 send_notification("❌ Session expired while running. Please start the bot again.")
                 return
 
+            if not _rescue_dashboard_present(page, timeout_ms=5000):
+                log("⚠️ Rescue dashboard missing — dashboard is broken")
+                dump_page_html(page, "dashboard_broken", screenshot=True)
+                if not send_notification("❌ Dashboard is broken, the bot has shut down. Please check the dashboard manually."):
+                    log("❌ Telegram failed. Exiting bot.")
+                    sys.exit(1)
+                return
+
             case_count = get_case_count(page)
 
             if case_count > 0:
-                # Check if table is stale (badge shows cases but table is empty)
-                has_rows = page.locator("div.complete-row").count() > 0
-                if not has_rows:
-                    log("⚠️ Badge shows cases but table is empty — retrying refresh")
-                    _refresh_dashboard(page)
-                    time.sleep(3)
-                    has_rows = page.locator("div.complete-row").count() > 0
-                    if not has_rows:
-                        log("⚠️ Still no rows after retry — dashboard is broken")
-                        dump_page_html(page, "dashboard_broken")
-                        if not send_notification("❌ Dashboard is broken, the bot has shut down. A case was detected that you may be credentialed for, please check the dashboard manually."):
-                            log("❌ Telegram failed. Exiting bot.")
-                            sys.exit(1)
-                        return
-
                 if last_state != "has_cases":
                     log(f"🔔 New case detected: {case_count}")
                     dump_page_html(page, "new_case_detected")
                 result = handle_new_case(page)
-                if result == "accepted":
-                    cases_without_popup = 0
-                elif result == "ignored":
-                    # Hospital is on the blocklist: leave the case alone and
-                    # keep watching. Not a popup failure — we saw the case fine.
-                    pass
-                elif result == "failed":
-                    if not send_notification("🚨 Credentialed case seen but unable to accept, please manually accept the case."):
-                        log("❌ Telegram failed. Exiting bot.")
-                        sys.exit(1)
-                    cases_without_popup += 1
-                    if cases_without_popup >= POPUP_FAILURE_THRESHOLD:
-                        log(f"⚠️ {cases_without_popup} consecutive credentialed cases with no popup. Notification system may be dead.")
-                        dump_page_html(page, "notification_system_dead")
-                        if not send_notification(f"⚠️ {cases_without_popup} credentialed cases failed acceptance. Restarting bot to reconnect notifications."):
+                if result == "failed":
+                    # Notify once per stuck case, then keep watching and
+                    # retrying every poll (the case may become acceptable).
+                    new = FAILED_CASE_KEYS - notified_failures
+                    if new:
+                        for reason in sorted(new):
+                            log(f"⚠️ Unable to accept case ({reason})")
+                        dump_page_html(page, "failed_accept_credentialed", screenshot=True)
+                        if not send_notification("🚨 Rescue case seen but unable to accept, please check and manually accept the case."):
                             log("❌ Telegram failed. Exiting bot.")
                             sys.exit(1)
-                        return
-                # "not_credentialed" - don't count toward popup failure threshold
+                        notified_failures |= new
+                # "accepted", "ignored" (blocklist), "not_credentialed": keep watching.
                 last_state = "has_cases"
             else:
                 if last_state != "no_cases":
@@ -855,121 +878,6 @@ def bot_loop(page):
                 last_state = "no_cases"
 
             interruptible_sleep(2)
-    except Exception as e:
-        log(f"⚠️ Unhandled bot error: {e}")
-        dump_page_html(page, "unhandled_error")
-
-
-# ---------------- OBSERVATION MODE (new Synapse UI) ---------------- #
-#
-# The Dec 2026 Synapse redesign removed every element bot_loop/handle_new_case
-# relied on (rescue count badge, div.complete-row, the rescue notification
-# popup). Until those are rewritten against real markup of the new Rescue view,
-# the bot runs in observation mode: it NEVER clicks Accept, it records the
-# Rescue view whenever it changes, and it alerts the user on Telegram when an
-# Accept button appears so they can accept manually.
-
-OBSERVE_POLL_SECONDS = 5
-OBSERVE_REFRESH_SECONDS = 60       # re-open the Rescue view to keep data fresh
-OBSERVE_PERIODIC_DUMP_SECONDS = 600
-OBSERVE_MIN_DUMP_GAP_SECONDS = 20  # throttle change-triggered dumps
-
-ACCEPT_TEXT = re.compile(r"\bAccept\b", re.I)
-
-# Text of every tab / nav link / badge / dialog on the page. Counts like
-# "All (1)" or a badge going 0 -> 1 change this, so a new case should too.
-_SIGNATURE_JS = r"""
-() => {
-  const sel = '[role="tab"], .nav-link, sevaro-badge, [role="dialog"], ' +
-              '[role="alertdialog"], app-notification-card, ' +
-              'app-post-rescue-broadcast-popup';
-  const out = [];
-  for (const el of document.querySelectorAll(sel)) {
-    const r = el.getBoundingClientRect();
-    if (r.width === 0 && r.height === 0) continue;
-    // Drop relative times ("13 hours ago") so they don't count as changes.
-    const t = (el.innerText || el.getAttribute('aria-label') || '')
-      .replace(/\b(a few|an?|\d+)\s+(second|minute|hour|day)s?\s+ago\b/gi, '')
-      .replace(/\s+/g, ' ').trim();
-    if (t) out.push(el.tagName.toLowerCase() + ': ' + t.slice(0, 120));
-  }
-  return out;
-}
-"""
-
-
-def _page_signature(page):
-    try:
-        return page.evaluate(_SIGNATURE_JS)
-    except Exception as e:
-        log(f"⚠️ Could not read page signature: {e}")
-        return None
-
-
-def _visible_accept_buttons(page):
-    try:
-        return page.locator("button:visible").filter(has_text=ACCEPT_TEXT).count()
-    except Exception:
-        return 0
-
-
-def observe_loop(page):
-    log("👀 Observation mode: recording the new Rescue view (will NOT accept cases)")
-    last_sig = None
-    last_dump = 0.0
-    last_periodic = time.time()
-    last_refresh = time.time()
-    accept_visible = False
-
-    try:
-        while not SHUTDOWN_REQUESTED:
-            check_hard_timeout()
-            now = time.time()
-
-            if page.locator('input[name="identifier"]').count() > 0:
-                log("⚠️ Detected login page. Session expired, exiting bot.")
-                dump_page_html(page, "session_expired")
-                send_notification("❌ Session expired while running. Please start the bot again.")
-                return
-
-            accept_count = _visible_accept_buttons(page)
-            if accept_count and not accept_visible:
-                log(f"🔔 {accept_count} Accept button(s) visible — possible rescue case")
-                dump_page_html(page, "possible_case", screenshot=True)
-                last_dump = now
-                if not send_notification(
-                    "🚨 Possible rescue case on screen! The bot can't accept cases in the "
-                    "new Synapse UI yet — please accept it manually."
-                ):
-                    log("❌ Telegram failed. Exiting bot.")
-                    sys.exit(1)
-            elif not accept_count and accept_visible:
-                log("💤 Accept button gone")
-                dump_page_html(page, "possible_case_gone", screenshot=True)
-                last_dump = now
-            accept_visible = bool(accept_count)
-
-            sig = _page_signature(page)
-            if sig is not None and sig != last_sig:
-                if last_sig is not None:
-                    added = [s for s in sig if s not in last_sig]
-                    removed = [s for s in last_sig if s not in sig]
-                    log(f"🔄 Rescue view changed. +{added[:10]} -{removed[:10]}")
-                    if now - last_dump >= OBSERVE_MIN_DUMP_GAP_SECONDS:
-                        dump_page_html(page, "rescue_view_changed", screenshot=True)
-                        last_dump = now
-                last_sig = sig
-
-            if now - last_periodic >= OBSERVE_PERIODIC_DUMP_SECONDS:
-                dump_page_html(page, "rescue_view_periodic", screenshot=True)
-                last_periodic = last_dump = now
-
-            # Don't navigate away while a possible case is on screen.
-            if not accept_visible and now - last_refresh >= OBSERVE_REFRESH_SECONDS:
-                _refresh_dashboard(page)
-                last_refresh = time.time()
-
-            interruptible_sleep(OBSERVE_POLL_SECONDS)
     except Exception as e:
         log(f"⚠️ Unhandled bot error: {e}")
         dump_page_html(page, "unhandled_error", screenshot=True)
@@ -1011,16 +919,10 @@ with sync_playwright() as p:
         page = context.new_page()
         login(page)
         new_page = start_synapse(context, page)
-        if not send_notification(
-            "🟡 Synapse changed its layout, so the bot is in OBSERVATION MODE: it will "
-            "NOT accept cases. It records the new Rescue page and pings you if an "
-            "Accept button appears. Please watch for cases manually."
-        ):
+        if not send_notification("🟢 Bot is now watching for rescue cases."):
             log("❌ Telegram failed. Exiting bot.")
             sys.exit(1)
-        # bot_loop(new_page) relies on pre-redesign selectors; re-enable once
-        # it's been rewritten for the new Rescue view.
-        observe_loop(new_page)
+        bot_loop(new_page)
 
     finally:
         if browser:
