@@ -89,7 +89,18 @@ SYNAPSE_SELECTOR = '[data-se="app-card-title"][title="Synapse 2.0"]'
 # hospital cell, which also excludes any "no data" placeholder row.
 RESCUE_DASHBOARD_INDICATOR = "app-rescue-dashboard"
 ACTIVE_RESCUES_TAB = 'app-rescue-dashboard button[role="tab"][data-sev-tab-id="activeRescues"]'
-CASE_ROW_SELECTOR = 'app-rescue-dashboard tbody tr:has(td[data-sev-column-key="hospital"])'
+# While the table loads it shows 10 placeholder rows (app-skeleton-cell) and
+# the table wrapper has aria-busy="true". Those rows are NOT cases.
+CASE_ROW_SELECTOR = (
+    'app-rescue-dashboard tbody tr:has(td[data-sev-column-key="hospital"])'
+    ':not(:has(app-skeleton-cell))'
+)
+TABLE_LOADING_SELECTOR = (
+    'app-rescue-dashboard .rescue-dashboard__table[aria-busy="true"], '
+    'app-rescue-dashboard app-skeleton-cell'
+)
+TABLE_LOAD_TIMEOUT_SECONDS = 20
+MAX_CONSECUTIVE_LOAD_FAILURES = 5
 ROW_HOSPITAL = '.rescue-dashboard__hospital-name'
 ROW_HOSPITAL_AVATAR = '[data-dd-action-name="rescue-dashboard-hospital"] .sev-avatar'
 ROW_PATIENT_AVATAR = '[data-dd-action-name="rescue-dashboard-patient-name"] .sev-avatar'
@@ -97,6 +108,9 @@ ROW_PATIENT_NAME = '[data-dd-action-name="rescue-dashboard-patient-name"] .sev-a
 ROW_PATIENT_MRN = '[data-dd-action-name="rescue-dashboard-patient-name"] .sev-avatar__subtitle'
 ROW_ACTIONS = 'td[data-sev-column-key="actions"]'
 ROW_NOT_CREDENTIALED = '.rescue-dashboard__blocked'  # "You're not credentialed for this hospital."
+# Once a case has been accepted (triager assigned, e.g. "Waiting for Final Rec")
+# it stays on Active Rescues with a "View case" button instead of Accept.
+ROW_VIEW_CASE = '[data-dd-action-name="rescue-dashboard-view-case"]'
 ACCEPT_TEXT = re.compile(r"^\s*Accept\b", re.I)
 
 EMAIL = os.environ.get("EMAIL")
@@ -135,7 +149,9 @@ def send_notification(msg):
                 return True
             log(f"Telegram failed ({r.status_code}, attempt {attempt}/{TELEGRAM_MAX_ATTEMPTS}): {r.text}")
         except Exception as e:
-            log(f"Telegram error (attempt {attempt}/{TELEGRAM_MAX_ATTEMPTS}): {e}")
+            # requests puts the URL (which contains the bot token) in the error.
+            err = str(e).replace(TELEGRAM_BOT_TOKEN, "<token>")
+            log(f"Telegram error (attempt {attempt}/{TELEGRAM_MAX_ATTEMPTS}): {err}")
 
         if attempt < TELEGRAM_MAX_ATTEMPTS:
             backoff = min(2 ** attempt, 30)  # 2s, 4s, 8s, 16s, capped at 30s
@@ -656,6 +672,7 @@ LAST_IGNORED_KEY = None
 BLOCKED_PATIENT_IDS = set()
 # Case keys already logged as "not credentialed" (log once per case).
 NOT_CREDENTIALED_LOGGED = set()
+ALREADY_TAKEN_LOGGED = set()
 
 
 def case_is_blocked(hospital, patient, patient_id):
@@ -703,6 +720,10 @@ def _row_not_credentialed(row):
     return row.locator(f"{ROW_ACTIONS} {ROW_NOT_CREDENTIALED}").count() > 0
 
 
+def _row_already_taken(row):
+    return row.locator(f"{ROW_ACTIONS} {ROW_VIEW_CASE}").count() > 0
+
+
 # Why the last handle_new_case() call returned "failed" (one entry per case).
 # bot_loop notifies the user once per new entry, then keeps retrying silently.
 FAILED_CASE_KEYS = set()
@@ -733,6 +754,7 @@ def handle_new_case(page):
             if SHUTDOWN_REQUESTED:
                 return "not_credentialed"
 
+            _wait_table_loaded(page, timeout_s=5)
             rows = page.locator(CASE_ROW_SELECTOR)
             saw_blocked = saw_unknown = False
             failing = set()
@@ -749,6 +771,13 @@ def handle_new_case(page):
                     continue
 
                 btn = _row_accept_button(row)
+                if btn is None and _row_already_taken(row):
+                    # Already accepted (by us or someone else) — not a failure.
+                    if key not in ALREADY_TAKEN_LOGGED:
+                        ALREADY_TAKEN_LOGGED.add(key)
+                        log(f"👀 Already accepted (View case): {hospital} / {patient} / {patient_id}")
+                    continue
+
                 if btn is None:
                     saw_unknown = True
                     failing.add(f"no Accept button: {hospital} / {patient} / {patient_id}")
@@ -795,6 +824,22 @@ def handle_new_case(page):
         return "failed"
 
 
+def _wait_table_loaded(page, timeout_s=TABLE_LOAD_TIMEOUT_SECONDS):
+    """Wait until the rescue table has finished loading (no aria-busy, no
+    skeleton placeholder rows). Returns False if it's still loading at timeout."""
+    deadline = time.time() + timeout_s
+    while not SHUTDOWN_REQUESTED:
+        try:
+            if page.locator(TABLE_LOADING_SELECTOR).count() == 0:
+                return True
+        except Exception:
+            pass
+        if time.time() >= deadline:
+            return False
+        time.sleep(0.5)
+    return False
+
+
 def get_case_count(page):
     """Number of case rows on the Active rescue dashboard. The new UI has no
     count badge on the Rescue toggle, so the table itself is the source."""
@@ -829,6 +874,7 @@ def _refresh_dashboard(page):
 def bot_loop(page):
     last_state = None
     notified_failures = set()
+    load_failures = 0
     log("👀 Bot running...")
 
     try:
@@ -850,6 +896,22 @@ def bot_loop(page):
                     log("❌ Telegram failed. Exiting bot.")
                     sys.exit(1)
                 return
+
+            # Don't count the loading placeholders as cases.
+            if not _wait_table_loaded(page):
+                if SHUTDOWN_REQUESTED:
+                    break
+                load_failures += 1
+                log(f"⚠️ Rescue table still loading after {TABLE_LOAD_TIMEOUT_SECONDS}s "
+                    f"({load_failures}/{MAX_CONSECUTIVE_LOAD_FAILURES})")
+                if load_failures >= MAX_CONSECUTIVE_LOAD_FAILURES:
+                    dump_page_html(page, "table_never_loaded", screenshot=True)
+                    if not send_notification("❌ Rescue dashboard never finishes loading, the bot has shut down. Please check the dashboard manually."):
+                        log("❌ Telegram failed. Exiting bot.")
+                        sys.exit(1)
+                    return
+                continue
+            load_failures = 0
 
             case_count = get_case_count(page)
 

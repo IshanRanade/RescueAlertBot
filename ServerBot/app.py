@@ -106,7 +106,8 @@ def send_telegram(msg):
         log(f"Telegram failed ({r.status_code}): {r.text}")
         return False
     except Exception as e:
-        log(f"Telegram error: {e}")
+        # requests puts the URL (which contains the bot token) in the error.
+        log(f"Telegram error: {str(e).replace(token, '<token>')}")
         return False
 
 
